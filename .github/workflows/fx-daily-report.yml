@@ -1,0 +1,78 @@
+name: Daily CNY FX Report
+
+on:
+  # Uncomment the schedule block in your private fork to enable GitHub Actions cron triggers
+  # (or trigger this workflow via workflow_dispatch from an external scheduler such as cron-job.org):
+  # schedule:
+  #   - cron: "13 1 * * *"
+  #   - cron: "29 1 * * *"
+  workflow_dispatch:
+    inputs:
+      report_date:
+        description: "Optional report date (YYYY-MM-DD, Asia/Shanghai). Leave empty for today."
+        required: false
+        default: ""
+      dry_run:
+        description: "Dry run without sending email"
+        required: false
+        type: boolean
+        default: false
+      test_to_self:
+        description: "Send isolated [测试] copy only to GMAIL_USER"
+        required: false
+        type: boolean
+        default: false
+
+concurrency:
+  group: fx-daily-report
+  cancel-in-progress: false
+
+jobs:
+  send-fx-report:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Chinese font for Matplotlib chart
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends fonts-noto-cjk
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install Python dependencies
+        run: pip install -r requirements.txt
+
+      - name: Run unit tests
+        run: python -m unittest discover -s tests -v
+
+      - name: Fetch FX rates, build chart, and dispatch email
+        env:
+          FX_RECIPIENTS: ${{ secrets.FX_RECIPIENTS }}
+          FX_SENDER_NAME: ${{ secrets.FX_SENDER_NAME }}
+          GMAIL_USER: ${{ secrets.GMAIL_USER }}
+          GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
+          FX_GAS_WEBHOOK_URL: ${{ secrets.FX_GAS_WEBHOOK_URL }}
+          FX_WEBHOOK_SECRET: ${{ secrets.FX_WEBHOOK_SECRET }}
+          REPORT_DATE_INPUT: ${{ inputs.report_date }}
+          DRY_RUN_INPUT: ${{ inputs.dry_run }}
+          TEST_TO_SELF_INPUT: ${{ inputs.test_to_self }}
+        run: |
+          args=()
+          if [ -n "$REPORT_DATE_INPUT" ]; then
+            args+=(--date "$REPORT_DATE_INPUT")
+          fi
+          if [ "$DRY_RUN_INPUT" = "true" ]; then
+            args+=(--dry-run --skip-wait)
+          elif [ "$TEST_TO_SELF_INPUT" = "true" ]; then
+            args+=(--to "$GMAIL_USER" --subject-prefix "[测试] " --skip-duplicate-check --skip-wait)
+          fi
+          python -X utf8 send_fx_daily_report.py "${args[@]}"
