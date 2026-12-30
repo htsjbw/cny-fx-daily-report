@@ -324,9 +324,16 @@ def fetch_from_all_sources(report_date: date) -> tuple[list[FXQuote], list[str]]
     return quotes, errors
 
 
-def generate_chart(report_date: date, script_path: Path) -> tuple[dict, bytes]:
+def generate_chart(
+    report_date: date,
+    script_path: Path,
+    supplement: Optional[dict] = None,
+) -> tuple[dict, bytes]:
+    cmd = [sys.executable, "-X", "utf8", str(script_path), report_date.isoformat()]
+    if supplement is not None:
+        cmd.extend(["--supplement-json", json.dumps(supplement, ensure_ascii=False)])
     proc = subprocess.run(
-        [sys.executable, "-X", "utf8", str(script_path), report_date.isoformat()],
+        cmd,
         capture_output=True,
         text=True,
         check=True,
@@ -376,11 +383,24 @@ def build_report_bodies(
     )
 
     if chart_meta is not None:
-        source_url = chart_meta["source"]
-        source_label = "国家外汇管理局人民币汇率查询"
+        if chart_meta.get("history_backend") == "chinamoney":
+            source_text = f"数据来源：中国货币网人民币汇率中间价（{CHINAMONEY_PAGE_URL}）"
+            source_html = f'<p>数据来源：<a href="{CHINAMONEY_PAGE_URL}">中国货币网人民币汇率中间价</a>。</p>'
+        elif chart_meta.get("supplemented"):
+            source_text = (
+                f"数据来源：{quote.source_label}（{quote.source_url}）、"
+                f"国家外汇管理局人民币汇率查询（{chart_meta['source']}）"
+            )
+            source_html = (
+                f'<p>数据来源：<a href="{quote.source_url}">{quote.source_label}</a>、'
+                f'<a href="{chart_meta["source"]}">国家外汇管理局人民币汇率查询</a>。</p>'
+            )
+        else:
+            source_text = f"数据来源：国家外汇管理局人民币汇率查询（{chart_meta['source']}）"
+            source_html = f'<p>数据来源：<a href="{chart_meta["source"]}">国家外汇管理局人民币汇率查询</a>。</p>'
     else:
-        source_url = quote.source_url
-        source_label = quote.source_label
+        source_text = f"数据来源：{quote.source_label}（{quote.source_url}）"
+        source_html = f'<p>数据来源：<a href="{quote.source_url}">{quote.source_label}</a>。</p>'
 
     bullets_text = [
         f"- 1澳元 = {aud_2} 元人民币",
@@ -402,7 +422,7 @@ def build_report_bodies(
         status_line,
         *bullets_text,
         raw_line,
-        f"数据来源：{source_label}（{source_url}）",
+        source_text,
     ]
     html_parts = [
         '<div style="font-family:Arial,\'Microsoft YaHei\',sans-serif;color:#222">',
@@ -410,7 +430,7 @@ def build_report_bodies(
         f"<p>{status_line}</p>",
         bullets_html,
         f"<p>{raw_line}</p>",
-        f'<p>数据来源：<a href="{source_url}">{source_label}</a>。</p>',
+        source_html,
     ]
 
     if chart_meta is not None:
@@ -504,11 +524,32 @@ def resolve_daily_report(
             "pngFilename": None,
         }
 
-    # Generate and validate three-month chart from SAFE
-    chart_attempts = 2
-    for attempt in range(chart_attempts):
+    # Generate and validate three-month chart:
+    # 1. Try pure SAFE first (plus 1 retry after 60s when waiting is enabled).
+    # 2. If SAFE still lags behind today's verified CFETS/PBOC quote at 09:20 CST,
+    #    pass today's verified official quote via --supplement-json so the 3-month chart
+    #    still renders cleanly and matches the email body exactly.
+    short_names = {"chinamoney": "中国货币网", "pbc": "中国人民银行", "safe": "国家外汇管理局"}
+    supplement_payload = {
+        "date": selected.quote_date.isoformat(),
+        "source_short": short_names.get(selected.source_id, "中国货币网"),
+        "rates_per_unit": selected.formatted_rates_per_unit(),
+    }
+
+    chart_plan: list[tuple[Optional[dict], bool]] = [(None, False)]
+    if max_wait_seconds > 0:
+        chart_plan.append((None, True))
+    chart_plan.append((supplement_payload, False))
+
+    last_chart_err: Optional[Exception] = None
+    for supplement_arg, should_sleep_before in chart_plan:
+        if should_sleep_before:
+            time.sleep(min(retry_interval_seconds, 60))
         try:
-            candidate_meta, candidate_png = generate_chart(report_date, chart_script)
+            if supplement_arg is None:
+                candidate_meta, candidate_png = generate_chart(report_date, chart_script)
+            else:
+                candidate_meta, candidate_png = generate_chart(report_date, chart_script, supplement=supplement_arg)
             if candidate_meta.get("last_quote_date") != selected.quote_date.isoformat():
                 raise ValueError(
                     f"Chart last_quote_date ({candidate_meta.get('last_quote_date')}) "
@@ -522,12 +563,13 @@ def resolve_daily_report(
             chart_meta = candidate_meta
             png_bytes = candidate_png
             png_filename = f"fx-rates-3months-{report_date.isoformat()}.png"
+            last_chart_err = None
             break
         except Exception as exc:
-            if attempt + 1 < chart_attempts and max_wait_seconds > 0:
-                time.sleep(min(retry_interval_seconds, 60))
-                continue
-            chart_note = f"注：本次近三个月走势图未生成（{exc}），以上报价与官方来源已核实无误。"
+            last_chart_err = exc
+
+    if chart_meta is None and last_chart_err is not None:
+        chart_note = f"注：本次近三个月走势图未生成（{last_chart_err}），以上报价与官方来源已核实无误。"
 
     text_body, html_body = build_report_bodies(
         report_date=report_date,

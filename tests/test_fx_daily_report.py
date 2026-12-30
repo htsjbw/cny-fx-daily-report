@@ -243,6 +243,100 @@ class FxDailyReportTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 s.main(["--date", "2026-12-26", "--skip-wait"])
 
+    def test_safe_lag_supplement_appends_today_official_quote(self):
+        import fx_daily_chart as chart
+        from datetime import timedelta
+
+        start = date(2026, 9, 30)
+        mock_quotes = {}
+        d = start
+        while d <= date(2026, 12, 29):
+            if d.weekday() < 5:
+                mock_quotes[d] = (Decimal("4.3577"), Decimal("0.041174"), Decimal("6.7002"), Decimal("4.6621"))
+            d += timedelta(days=1)
+
+        supplement = {
+            "date": "2026-12-30",
+            "source_short": "中国货币网",
+            "rates_per_unit": {"AUD": "4.3458", "JPY": "0.041133", "USD": "6.6998", "CAD": "4.6424"},
+        }
+        with patch.object(chart, "fetch_safe_history", return_value=(chart.SOURCE + "?startDate=2026-09-30&endDate=2026-12-30", dict(mock_quotes))):
+            meta, png_bytes = chart.build_chart(date(2026, 12, 30), supplement=supplement)
+
+        self.assertTrue(png_bytes.startswith(b"\x89PNG"))
+        self.assertTrue(meta["supplemented"])
+        self.assertEqual(meta["history_backend"], "safe")
+        self.assertEqual(meta["last_quote_date"], "2026-12-30")
+        self.assertEqual(meta["rates_per_unit"], supplement["rates_per_unit"])
+
+    def test_safe_conflict_with_supplement_raises(self):
+        import fx_daily_chart as chart
+
+        quotes = {
+            date(2026, 12, 30): (Decimal("4.3500"), Decimal("0.041100"), Decimal("6.7000"), Decimal("4.6400"))
+        }
+        supplement = {
+            "date": "2026-12-30",
+            "source_short": "中国货币网",
+            "rates_per_unit": {"AUD": "4.3458", "JPY": "0.041133", "USD": "6.6998", "CAD": "4.6424"},
+        }
+        with self.assertRaises(ValueError):
+            chart.apply_supplement_quote(quotes, date(2026, 12, 30), supplement)
+
+    def test_resolve_daily_report_supplements_when_safe_lags(self):
+        today_quote = s.FXQuote(
+            quote_date=date(2026, 12, 30),
+            source_id="chinamoney",
+            source_label="中国货币网人民币汇率中间价",
+            source_url=s.CHINAMONEY_PAGE_URL,
+            rates_per_unit={
+                "AUD": Decimal("4.3458"),
+                "JPY": Decimal("0.041133"),
+                "USD": Decimal("6.6998"),
+                "CAD": Decimal("4.6424"),
+            },
+        )
+        lagging_meta = {
+            "source": s.safe_range_url(date(2026, 12, 30)),
+            "history_backend": "safe",
+            "supplemented": False,
+            "first_quote_date": "2026-09-30",
+            "last_quote_date": "2026-12-29",
+            "trading_days": 60,
+            "rates_per_unit": {"AUD": "4.3577", "JPY": "0.041174", "USD": "6.7002", "CAD": "4.6621"},
+        }
+        supplemented_meta = {
+            "source": s.safe_range_url(date(2026, 12, 30)),
+            "history_backend": "safe",
+            "supplemented": True,
+            "first_quote_date": "2026-09-30",
+            "last_quote_date": "2026-12-30",
+            "trading_days": 61,
+            "rates_per_unit": {"AUD": "4.3458", "JPY": "0.041133", "USD": "6.6998", "CAD": "4.6424"},
+        }
+
+        def fake_generate_chart(report_date, script_path, supplement=None):
+            if supplement is None:
+                return lagging_meta, b"\x89PNGold"
+            return supplemented_meta, b"\x89PNGnew"
+
+        with patch.object(s, "fetch_from_all_sources", return_value=([today_quote], [])), \
+             patch.object(s, "generate_chart", side_effect=fake_generate_chart):
+            res = s.resolve_daily_report(
+                report_date=date(2026, 12, 30),
+                chart_script=Path("fx_daily_chart.py"),
+                recipients=SAMPLE_RECIPIENTS,
+                max_wait_seconds=0,
+            )
+
+        self.assertEqual(res["mode"], "trading")
+        self.assertEqual(base64.b64decode(res["pngBase64"]), b"\x89PNGnew")
+        self.assertIn('<img src="cid:fx-chart"', res["htmlBody"])
+        self.assertIn("中国货币网人民币汇率中间价", res["htmlBody"])
+        self.assertIn("国家外汇管理局人民币汇率查询", res["htmlBody"])
+        self.assertNotIn("走势图未生成", res["htmlBody"])
+
 
 if __name__ == "__main__":
     unittest.main()
+
